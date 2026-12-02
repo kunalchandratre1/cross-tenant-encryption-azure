@@ -63,6 +63,7 @@ Every configuration step below has portal instructions and optional Bash/Azure C
 
 - **Portal-first:** complete the portal steps. Customer enterprise-app provisioning can use a single Cloud Shell command, or the optional browser-consent route in step 4.
 - **Bash:** use Azure Cloud Shell Bash or a workstation with current Azure CLI. Commands are Bash, not Windows PowerShell.
+- **VS Code Git Bash (interactive):** when pasting commands directly into the terminal, skip `set -Eeuo pipefail` and the following `trap ... ERR` line in both initializers; they can catch failures in interactive prompt hooks, and `set -e` closes the terminal on the first failed command (VS Code reports `terminated with exit code: 1`). Stop manually on any command error. Keep these lines when running a saved script with `bash setup.sh` (including from VS Code Git Bash); do not use `source setup.sh`, which applies the settings to the interactive shell. If already enabled, clear them with `trap - ERR; set +e; set +u; set +E; set +o pipefail` before continuing. Git Bash also rewrites arguments that start with `/` (such as `/keys` or `/CN=...`) into Windows paths; commands that pass such values are prefixed with `MSYS_NO_PATHCONV=1`, which has no effect on other platforms.
 - **PowerShell:** use PowerShell **7.4 or newer** with current `Az.Accounts`, `Az.Resources`, `Az.ManagedServiceIdentity`, `Az.KeyVault`, and `Az.Sql`.
 - Each party uses their **own workstation/profile/session**. Do not share an authenticated Cloud Shell or CLI configuration directory.
 - Keep that party's variables in the same shell between steps. If restarting or mixing portal and script steps, initialize the variables again and populate IDs from the checkpoints before continuing.
@@ -329,6 +330,20 @@ The customer does **not** need the UAMI in their directory, the ISV app object I
 
 ## 7. Step 4 - Customer initializes their own session and provisions the enterprise application
 
+### Find the customer admin public IP for `CUSTOMER_ADMIN_CIDR`
+
+Run this **in the same environment that will run the HSM commands** (Cloud Shell or the customer admin workstation):
+
+```bash
+curl -s https://api.ipify.org; echo
+```
+
+Use the output as a single-address CIDR, for example `203.0.113.10/32`, for `CUSTOMER_ADMIN_CIDR` / `$CustomerAdminCidr` below.
+
+- Cloud Shell's egress IP is **not static** and is **not** covered by trusted-services bypass. If HSM data-plane commands later fail with forbidden/network errors, rerun the command and update **Managed HSM > Networking** with the new IP.
+- Portal operations use the **browser's** public IP, not Cloud Shell's. If mixing portal and Cloud Shell, allow both.
+- Remove temporary admin IPs after setup; Azure SQL does not need them.
+
 ### Customer session - Bash
 
 ```bash
@@ -516,21 +531,70 @@ Get-AzKeyVaultManagedHsm -Name $HsmName -ResourceGroupName $CustomerRg | Format-
 
 The portal does not replace the customer's key-custody process. Obtain three **public RSA certificates** from customer custodians and use a 2-of-3 quorum (or an approved stronger arrangement). Keep their corresponding encrypted private keys separately with those custodians.
 
-If starting from nothing, each custodian can run the following on their own approved secure/offline workstation with OpenSSL. Run once per custodian, changing `custodian1` to `custodian2` or `custodian3` on the other workstations. This prompts for a private-key passphrase. Do not put that passphrase in command arguments or source control.
+Managed HSM requires **at least three** wrapping certificates (maximum 10). Three custodians with a quorum of **2** is the recommended baseline: any two custodians can recover the HSM, so losing one key does not cause permanent loss, and no single custodian can recover it alone. Do not use one person/key for all three.
+
+If starting from nothing, each custodian runs **only their own block** below on their own approved secure/offline workstation with OpenSSL. Each command prompts for that custodian's private-key passphrase. Do not put the passphrase in command arguments or source control. Do not use Cloud Shell for private-key generation.
 
 ### Bash - each customer custodian's secure workstation
 
+Paste each block into a Bash terminal only (Git Bash, Linux, or macOS), not PowerShell. `MSYS_NO_PATHCONV=1` stops Git Bash on Windows from rewriting `/CN=...` into a Windows path; it is harmless on other platforms. If a command fails (for example, mismatched passphrase), fix it and rerun that custodian's block.
+
+Custodian 1 only:
+
 ```bash
-set -euo pipefail
 umask 077
 openssl genrsa -aes256 -out custodian1.key 3072
-openssl req -new -x509 -sha256 -days 3650 \
+MSYS_NO_PATHCONV=1 openssl req -new -x509 -sha256 -days 3650 \
   -key custodian1.key -out custodian1.cer -subj "/CN=Customer-HSM-Custodian-1"
+```
+
+Custodian 2 only:
+
+```bash
+umask 077
+openssl genrsa -aes256 -out custodian2.key 3072
+MSYS_NO_PATHCONV=1 openssl req -new -x509 -sha256 -days 3650 \
+  -key custodian2.key -out custodian2.cer -subj "/CN=Customer-HSM-Custodian-2"
+```
+
+Custodian 3 only:
+
+```bash
+umask 077
+openssl genrsa -aes256 -out custodian3.key 3072
+MSYS_NO_PATHCONV=1 openssl req -new -x509 -sha256 -days 3650 \
+  -key custodian3.key -out custodian3.cer -subj "/CN=Customer-HSM-Custodian-3"
+```
+
+#### If `.key` files exist but `.cer` files were not generated
+
+If `genrsa` created `custodianN.key` but `openssl req` failed or did not run (for example, `az keyvault security-domain download` reports `No such file or directory: 'custodian1.cer'`), do **not** regenerate the keys. Each custodian creates the certificate from their existing key and enters that key's passphrase:
+
+```bash
+# Custodian 1
+MSYS_NO_PATHCONV=1 openssl req -new -x509 -sha256 -days 3650 \
+  -key custodian1.key -out custodian1.cer -subj "/CN=Customer-HSM-Custodian-1"
+
+# Custodian 2
+MSYS_NO_PATHCONV=1 openssl req -new -x509 -sha256 -days 3650 \
+  -key custodian2.key -out custodian2.cer -subj "/CN=Customer-HSM-Custodian-2"
+
+# Custodian 3
+MSYS_NO_PATHCONV=1 openssl req -new -x509 -sha256 -days 3650 \
+  -key custodian3.key -out custodian3.cer -subj "/CN=Customer-HSM-Custodian-3"
+```
+
+Verify the certificates before downloading the security domain; expect one `subject=CN=Customer-HSM-Custodian-N` line per certificate:
+
+```bash
+for i in 1 2 3; do openssl x509 -in "custodian$i.cer" -noout -subject; done
 ```
 
 ### PowerShell - each customer custodian's secure workstation
 
-Use PowerShell 7.4+ and OpenSSL. Store the files in an access-controlled customer directory.
+Use PowerShell 7.4+ and OpenSSL. Store the files in an access-controlled customer directory. If `openssl` is not recognized, use the copy installed with Git for Windows for the current session: `$env:Path += ';C:\Program Files\Git\usr\bin'`.
+
+Custodian 1 only:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -539,6 +603,28 @@ openssl genrsa -aes256 -out custodian1.key 3072
 openssl req -new -x509 -sha256 -days 3650 `
     -key custodian1.key -out custodian1.cer -subj '/CN=Customer-HSM-Custodian-1'
 ```
+
+Custodian 2 only:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+openssl genrsa -aes256 -out custodian2.key 3072
+openssl req -new -x509 -sha256 -days 3650 `
+    -key custodian2.key -out custodian2.cer -subj '/CN=Customer-HSM-Custodian-2'
+```
+
+Custodian 3 only:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+openssl genrsa -aes256 -out custodian3.key 3072
+openssl req -new -x509 -sha256 -days 3650 `
+    -key custodian3.key -out custodian3.cer -subj '/CN=Customer-HSM-Custodian-3'
+```
+
+Each custodian keeps their `.key` file and passphrase and sends only their `.cer` file to the activation operator.
 
 Only collect the three `.cer` public certificate files on the customer's activation workstation. Never collect the three private keys together merely for convenience. Certificate expiration does not remove the need to retain the keys for HSM recovery.
 
@@ -596,11 +682,11 @@ If the portal version/region does not expose AES key generation, use the command
 
 ### Bash
 
-Run the role-assignment command first:
+Run the role-assignment command first. `MSYS_NO_PATHCONV=1` stops Git Bash on Windows from rewriting `/keys` into `C:/Program Files/Git/keys` (which fails with `Invalid RBAC scope`); it is harmless on other platforms.
 
 ```bash
 assert_context "$CUSTOMER_TENANT_ID" "$CUSTOMER_SUBSCRIPTION_ID"
-az keyvault role assignment create --hsm-name "$HSM_NAME" \
+MSYS_NO_PATHCONV=1 az keyvault role assignment create --hsm-name "$HSM_NAME" \
   --role "Managed HSM Crypto User" \
   --assignee-object-id "$CUSTOMER_ADMIN_OBJECT_ID" --scope /keys
 ```
@@ -648,6 +734,32 @@ Do not pass a version GUID alone, a versionless URI, an HSM resource ID, or a `.
 
 ## 11. Step 8 - Customer grants the application access to this key; handoff B
 
+### Why this step matters
+
+After step 7, the customer enterprise application exists, but it has **no permission on the key**. Without this grant, the HSM denies Azure SQL's request, and the database CMK setup fails.
+
+Example: for HSM `contoso-mhsm` and customer enterprise application object ID `22222222-bbbb-...`, this step means:
+
+> In `contoso-mhsm`, allow enterprise app `22222222-bbbb-...` to use **only** key `sql-tde-customer-a` for service encryption.
+
+#### Why it is set up this way
+
+1. **Least privilege**
+   The role allows only reading key metadata and wrapping/unwrapping the database key. The app cannot export, delete, or create keys.
+2. **Single-key scope**
+   Because the scope is `/keys/sql-tde-customer-a`, other keys in the HSM remain inaccessible. Future versions of that key stay covered after rotation.
+3. **Correct identity**
+   The role goes to the **customer-local enterprise app object ID** (`22222222-...`). It does **not** go to:
+   - an ISV user;
+   - the ISV managed identity; or
+   - the ISV app registration's object ID.
+
+   The HSM only recognizes identities in the customer tenant.
+4. **Customer control ("kill switch")**
+   If the customer removes this role or disables the key, SQL loses access to the key. The database then becomes **inaccessible**. This control is the core business value of CMK.
+5. **HSM-local permissions**
+   Managed HSM uses its own local RBAC. A normal Azure IAM role, such as `az role assignment create`, or a Key Vault access policy will **not** work here.
+
 ### Portal
 
 1. Open HSM **Local RBAC > Add role assignment**.
@@ -660,12 +772,14 @@ Do **not** use `Key Vault Crypto Service Encryption User`, a Key Vault access po
 
 ### Bash
 
+`MSYS_NO_PATHCONV=1` keeps Git Bash on Windows from rewriting the `/keys/...` scope into a Windows path.
+
 ```bash
 assert_context "$CUSTOMER_TENANT_ID" "$CUSTOMER_SUBSCRIPTION_ID"
-az keyvault role assignment create --hsm-name "$HSM_NAME" \
+MSYS_NO_PATHCONV=1 az keyvault role assignment create --hsm-name "$HSM_NAME" \
   --role "Managed HSM Crypto Service Encryption User" \
   --assignee-object-id "$CUSTOMER_SP_OBJECT_ID" --scope "/keys/$KEY_NAME"
-az keyvault role assignment list --hsm-name "$HSM_NAME" \
+MSYS_NO_PATHCONV=1 az keyvault role assignment list --hsm-name "$HSM_NAME" \
   --scope "/keys/$KEY_NAME" -o json
 printf 'Customer tenant: %s\nApplication client ID: %s\nCustomer SP object ID: %s\nVersioned key ID: %s\n' \
   "$CUSTOMER_TENANT_ID" "$APP_CLIENT_ID" "$CUSTOMER_SP_OBJECT_ID" "$KEY_ID"
